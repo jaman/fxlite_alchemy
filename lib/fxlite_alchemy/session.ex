@@ -282,13 +282,15 @@ defmodule FxliteAlchemy.Session do
     with {:ok, messages} <- FxliteAlchemy.Fxmsg.parse(body) do
       messages
       |> Enum.filter(&(&1.type == "BF"))
-      |> Enum.reduce_while(:pending, fn message, acc ->
-        case SessionInfo.from_bf(message) do
-          {:ok, info} -> {:halt, {:ok, info}}
-          {:error, reason} -> {:halt, {:error, reason}}
-          :pending -> {:cont, acc}
-        end
-      end)
+      |> Enum.reduce_while(:pending, &first_resolved_session/2)
+    end
+  end
+
+  defp first_resolved_session(message, acc) do
+    case SessionInfo.from_bf(message) do
+      {:ok, info} -> {:halt, {:ok, info}}
+      {:error, reason} -> {:halt, {:error, reason}}
+      :pending -> {:cont, acc}
     end
   end
 
@@ -492,15 +494,13 @@ defmodule FxliteAlchemy.Session do
 
   defp detect_client_ip do
     case :inet.getif() do
-      {:ok, interfaces} ->
-        interfaces
-        |> Enum.find_value("127.0.0.1", fn {ip, _broadcast, _mask} ->
-          if public_ip?(ip), do: to_string(:inet.ntoa(ip))
-        end)
-
-      _error ->
-        "127.0.0.1"
+      {:ok, interfaces} -> Enum.find_value(interfaces, "127.0.0.1", &public_interface_ip/1)
+      _error -> "127.0.0.1"
     end
+  end
+
+  defp public_interface_ip({ip, _broadcast, _mask}) do
+    if public_ip?(ip), do: to_string(:inet.ntoa(ip))
   end
 
   defp public_ip?({127, _b, _c, _d}), do: false
