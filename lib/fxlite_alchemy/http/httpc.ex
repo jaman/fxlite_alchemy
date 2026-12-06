@@ -30,12 +30,15 @@ defmodule FxliteAlchemy.Http.Httpc do
         verify: :verify_peer,
         cacerts: :public_key.cacerts_get(),
         depth: 3,
+        supported_groups: key_exchange_groups(),
         customize_hostname_check: [
           match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
         ]
       ]
     ]
   end
+
+  defp key_exchange_groups, do: [:x25519 | :ssl.groups(:default) -- [:x25519]]
 
   defp handle_response({:ok, {{_version, status, _reason}, _headers, body}})
        when status in 200..299 do
