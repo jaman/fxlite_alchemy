@@ -20,6 +20,7 @@ defmodule FxliteAlchemy.ScriptedTransport do
         das_batches: Keyword.get(opts, :das_batches, []),
         reject: Keyword.get(opts, :reject),
         fail_login: Keyword.get(opts, :fail_login, false),
+        unanswered: Keyword.get(opts, :unanswered, false),
         u55_queue: [],
         requests: []
       }
@@ -59,24 +60,7 @@ defmodule FxliteAlchemy.ScriptedTransport do
   end
 
   defp respond(%{type: "V"} = message, agent) do
-    request_id = message.fields["262"]
-    symbol = message.lists["146"] |> hd() |> Map.fetch!(:fields) |> Map.fetch!("55")
-
-    Agent.update(agent, fn state ->
-      case state.das_batches do
-        [das | rest] ->
-          %{
-            state
-            | das_batches: rest,
-              u55_queue: state.u55_queue ++ [u55(request_id, symbol, das)]
-          }
-
-        [] ->
-          reason = state.reject || "No data found"
-          %{state | u55_queue: state.u55_queue ++ [reject(request_id, reason)]}
-      end
-    end)
-
+    Agent.update(agent, &queue_answer(&1, message))
     {:ok, empty()}
   end
 
@@ -104,6 +88,26 @@ defmodule FxliteAlchemy.ScriptedTransport do
       ~s(<g><f n="9017">DAS</f><f n="9018">#{das}</f></g>) <>
       ~s(<g><f n="9017">9072</f><f n="9018">1</f></g>) <>
       ~s(<g><f n="9017">9011</f><f n="9018">1</f></g></l></m>)
+  end
+
+  defp queue_answer(%{unanswered: true} = state, _message), do: state
+
+  defp queue_answer(state, message) do
+    request_id = message.fields["262"]
+    symbol = message.lists["146"] |> hd() |> Map.fetch!(:fields) |> Map.fetch!("55")
+
+    case state.das_batches do
+      [das | rest] ->
+        %{
+          state
+          | das_batches: rest,
+            u55_queue: state.u55_queue ++ [u55(request_id, symbol, das)]
+        }
+
+      [] ->
+        reason = state.reject || "No data found"
+        %{state | u55_queue: state.u55_queue ++ [reject(request_id, reason)]}
+    end
   end
 
   defp reject(request_id, reason) do

@@ -9,6 +9,13 @@ defmodule FxliteAlchemy.Session do
   one server batch are walked backwards transparently until the requested
   range or count is satisfied.
 
+  A session that stops answering closes itself: when a request goes
+  unanswered for `:request_timeout`, or five polls in a row fail, every
+  pending request gets `{:error, :session_unresponsive}`, the unanswered one
+  `{:error, :timeout}`, and the process stops with reason `:normal`, so a
+  linked caller is not taken down with it. `FxliteAlchemy.SessionPool` logs in
+  afresh on the next checkout.
+
   ## Examples
 
       {:ok, session} =
@@ -42,6 +49,7 @@ defmodule FxliteAlchemy.Session do
   @default_request_timeout_ms 40_000
   @default_poll_timeout_ms 3_000
   @default_call_timeout_ms 120_000
+  @max_poll_failures 5
   @batch_size 300
 
   defstruct [
@@ -55,6 +63,7 @@ defmodule FxliteAlchemy.Session do
     :poll_task_ref,
     status: :connecting,
     seq: 0,
+    poll_failures: 0,
     awaiting: [],
     pending: %{}
   ]
@@ -167,12 +176,12 @@ defmodule FxliteAlchemy.Session do
   @impl true
   def handle_info({ref, poll_result}, %{poll_task_ref: ref} = state) do
     Process.demonitor(ref, [:flush])
-    {:noreply, state |> handle_poll_result(poll_result) |> start_poll()}
+    state |> handle_poll_result(poll_result) |> continue_polling()
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{poll_task_ref: ref} = state) do
     Logger.warning("fxlite poll task exited: #{inspect(reason)}")
-    {:noreply, start_poll(state)}
+    continue_polling(%{state | poll_failures: state.poll_failures + 1})
   end
 
   def handle_info({:request_timeout, request_id}, state) do
@@ -182,7 +191,7 @@ defmodule FxliteAlchemy.Session do
 
       {request, pending} ->
         GenServer.reply(request.caller, {:error, :timeout})
-        {:noreply, %{state | pending: pending}}
+        stop_unresponsive(%{state | pending: pending})
     end
   end
 
@@ -328,7 +337,7 @@ defmodule FxliteAlchemy.Session do
   defp handle_poll_result(state, {:ok, body}) do
     case FxliteAlchemy.Fxmsg.parse(body) do
       {:ok, messages} ->
-        Enum.reduce(messages, state, &route_message/2)
+        Enum.reduce(messages, %{state | poll_failures: 0}, &route_message/2)
 
       {:error, reason} ->
         Logger.warning("fxlite poll parse error: #{inspect(reason)}")
@@ -339,7 +348,7 @@ defmodule FxliteAlchemy.Session do
   defp handle_poll_result(state, {:error, reason}) do
     Logger.warning("fxlite poll failed: #{inspect(reason)}")
     Process.sleep(@session_poll_delay_ms)
-    state
+    %{state | poll_failures: state.poll_failures + 1}
   end
 
   defp route_message(message, state) do
@@ -467,6 +476,22 @@ defmodule FxliteAlchemy.Session do
   end
 
   defp start_poll(state), do: state
+
+  defp continue_polling(%{poll_failures: failures} = state)
+       when failures >= @max_poll_failures,
+       do: stop_unresponsive(state)
+
+  defp continue_polling(state), do: {:noreply, start_poll(state)}
+
+  defp stop_unresponsive(state) do
+    Enum.each(state.pending, fn {_request_id, request} ->
+      Process.cancel_timer(request.timer)
+      GenServer.reply(request.caller, {:error, :session_unresponsive})
+    end)
+
+    Logger.warning("fxlite session stopped answering; closing it")
+    {:stop, :normal, %{state | pending: %{}}}
+  end
 
   defp notify_awaiting(state, reply) do
     Enum.each(state.awaiting, &GenServer.reply(&1, reply))

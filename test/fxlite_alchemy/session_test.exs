@@ -166,4 +166,20 @@ defmodule FxliteAlchemy.SessionTest do
       GenServer.stop(session)
     end
   end
+
+  describe "a server that stops answering" do
+    test "times out the request and closes the session" do
+      {session, _transport} = start_session(unanswered: true)
+      :ok = Session.await_login(session)
+      monitor = Process.monitor(session)
+
+      assert {:error, :timeout} =
+               Session.get_candles(session, "EUR/USD", "1h",
+                 from: ~U[2026-07-20 00:00:00Z],
+                 to: ~U[2026-07-20 04:00:00Z]
+               )
+
+      assert_receive {:DOWN, ^monitor, :process, ^session, :normal}, 1_000
+    end
+  end
 end
